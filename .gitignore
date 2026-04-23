@@ -1,0 +1,25 @@
+# Environment (contains API keys)
+env.sh
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Large model files (if any)
+*.bin
+*.safetensors
