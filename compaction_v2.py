@@ -5,7 +5,7 @@ Key insight: Rolling compaction should do the SAME total summarization as
 traditional, but SPREAD over multiple turns to amortize prefill cost.
 
 Cycle flow:
-1. Normal operation until 90% of context limit
+1. Normal operation until 85% of context limit (configurable via cycle_trigger_ratio)
 2. START compaction cycle: plan N chunks to compact over N turns
 3. Each turn: compact ONE chunk, re-rotate surviving KV
 4. After N turns: cycle complete, back to normal operation
@@ -15,9 +15,8 @@ Cycle flow:
 import os
 import torch
 from dataclasses import dataclass, field
-from typing import List, Tuple, Optional, Dict, Any, Callable
+from typing import List, Tuple, Optional, Dict, Any
 from transformers import DynamicCache
-from kv_layout import KVLayout, Span, CacheManager
 from rope_utils import get_rope_params, shift_rope
 import time
 
@@ -131,6 +130,9 @@ class CompactionCycle:
     chunks_completed: int = 0
     # What content to compact in each remaining chunk
     pending_chunks: List[Tuple[int, int]] = field(default_factory=list)  # (start_idx, end_idx)
+    # Cumulative token shift from prior compaction steps in this cycle
+    # (total original tokens removed - total summary tokens inserted)
+    cumulative_shift: int = 0
 
 
 @dataclass
@@ -204,7 +206,6 @@ class RollingCompactorV2:
         self.turn_count += 1
 
         tokens_before = len(self.token_ids)
-        kv_before = self.kv_entries_last_turn
 
         # Format input
         if role == "user":
@@ -234,13 +235,13 @@ class RollingCompactorV2:
             tokens_compacted, summary_tokens, summary_text, original_text = self._execute_compaction_step()
 
         # Add the new tokens
-        self._append_tokens(new_tokens)
+        logits = self._append_tokens(new_tokens)
 
         # Generate response if user turn
         response = ""
         tokens_generated = 0
         if role == "user":
-            response, tokens_generated = self._generate_response()
+            response, tokens_generated = self._generate_response(logits)
 
         # Compute metrics
         tokens_after = len(self.token_ids)
@@ -330,14 +331,14 @@ class RollingCompactorV2:
         if not self.cycle.pending_chunks:
             return 0, 0, "", ""
 
-        # Get next chunk to compact
+        # Get next chunk to compact (indices relative to original sequence)
         start_idx, end_idx = self.cycle.pending_chunks.pop(0)
 
-        # Adjust indices if previous compactions shifted things
-        # (chunks are always at the START after previous compactions)
-        start_idx = 0
-        end_idx = min(end_idx - self.cycle.chunks_completed * (end_idx - start_idx) // 2,
-                      len(self.token_ids))
+        # Adjust indices by cumulative shift from prior compaction steps.
+        # Each prior step replaced N original tokens with M summary tokens,
+        # shifting everything after it left by (N - M).
+        start_idx = max(0, start_idx - self.cycle.cumulative_shift)
+        end_idx = min(end_idx - self.cycle.cumulative_shift, len(self.token_ids))
 
         if end_idx <= start_idx:
             return 0, 0, "", ""
@@ -363,6 +364,7 @@ class RollingCompactorV2:
 
         # Update cycle state
         self.cycle.chunks_completed += 1
+        self.cycle.cumulative_shift += len(tokens_to_compact) - len(summary_tokens_list)
         if not self.cycle.pending_chunks:
             self.cycle.active = False
 
@@ -400,14 +402,22 @@ class RollingCompactorV2:
         end_idx: int,
         summary_tokens: List[int],
     ):
-        """Replace a chunk with its summary, re-rotating surviving KV."""
+        """Replace a chunk with its summary, re-rotating surviving KV.
+
+        Handles three regions of the cache:
+        - Prefix: tokens [0, start_idx) — kept unchanged
+        - Chunk: tokens [start_idx, end_idx) — replaced with summary KV
+        - Tail: tokens [end_idx, ...) — kept, K vectors re-rotated by delta
+        """
         old_len = end_idx - start_idx
         new_len = len(summary_tokens)
         delta = new_len - old_len  # Usually negative
 
-        # Generate KV for summary
+        # Generate KV for summary at positions [start_idx, start_idx + new_len)
         summary_tensor = torch.tensor([summary_tokens], device=self.model.device)
-        summary_positions = torch.arange(new_len, device=self.model.device).unsqueeze(0)
+        summary_positions = torch.arange(
+            start_idx, start_idx + new_len, device=self.model.device
+        ).unsqueeze(0)
 
         with torch.no_grad():
             summary_out = self.model(
@@ -427,29 +437,33 @@ class RollingCompactorV2:
             sum_k = summary_cache.layers[layer_idx].keys
             sum_v = summary_cache.layers[layer_idx].values
 
-            # Get surviving tokens (after the compacted chunk)
-            surviving_k = old_k[:, :, end_idx:, :]
-            surviving_v = old_v[:, :, end_idx:, :]
+            # Prefix: tokens before the compacted chunk (unchanged)
+            prefix_k = old_k[:, :, :start_idx, :]
+            prefix_v = old_v[:, :, :start_idx, :]
 
-            # Re-rotate surviving K
-            if surviving_k.shape[2] > 0:
-                seq_len_surviving = surviving_k.shape[2]
+            # Tail: tokens after the compacted chunk (need re-rotation)
+            tail_k = old_k[:, :, end_idx:, :]
+            tail_v = old_v[:, :, end_idx:, :]
+
+            # Re-rotate tail K vectors by delta positions
+            if tail_k.shape[2] > 0:
+                seq_len_tail = tail_k.shape[2]
                 delta_tensor = torch.full(
-                    (seq_len_surviving,),
+                    (seq_len_tail,),
                     delta,
-                    device=surviving_k.device,
+                    device=tail_k.device,
                     dtype=torch.long,
                 )
-                surviving_k = shift_rope(
-                    surviving_k,
+                tail_k = shift_rope(
+                    tail_k,
                     delta_tensor,
-                    self.inv_freq.to(surviving_k.device),
+                    self.inv_freq.to(tail_k.device),
                     self.attention_scaling,
                 )
 
-            # Concatenate: [summary, surviving]
-            new_k = torch.cat([sum_k, surviving_k], dim=2)
-            new_v = torch.cat([sum_v, surviving_v], dim=2)
+            # Concatenate: [prefix, summary, tail]
+            new_k = torch.cat([prefix_k, sum_k, tail_k], dim=2)
+            new_v = torch.cat([prefix_v, sum_v, tail_v], dim=2)
 
             new_key_cache.append(new_k)
             new_value_cache.append(new_v)
@@ -466,12 +480,17 @@ class RollingCompactorV2:
         self.cache = new_cache
 
         # Update token tracking
-        surviving_tokens = self.token_ids[end_idx:]
-        self.token_ids = summary_tokens + surviving_tokens
+        prefix_tokens = self.token_ids[:start_idx]
+        tail_tokens = self.token_ids[end_idx:]
+        self.token_ids = prefix_tokens + list(summary_tokens) + tail_tokens
         self.cache_positions = list(range(len(self.token_ids)))
 
-    def _append_tokens(self, new_tokens: List[int]):
-        """Append new tokens to sequence and cache."""
+    def _append_tokens(self, new_tokens: List[int]) -> torch.Tensor:
+        """Append new tokens to sequence and cache.
+
+        Returns the output logits from the forward pass. The last logit
+        (logits[0, -1]) predicts the next token after the appended sequence.
+        """
         if self.cache is None:
             # First tokens - full prefill
             input_ids = torch.tensor([new_tokens])
@@ -497,14 +516,31 @@ class RollingCompactorV2:
             self.token_ids.extend(new_tokens)
             self.cache_positions.extend(range(seq_len, seq_len + len(new_tokens)))
 
-    def _generate_response(self, max_tokens: int = 50) -> Tuple[str, int]:
-        """Generate response and return (text, token_count)."""
+        return outputs.logits
+
+    def _generate_response(self, logits: torch.Tensor, max_tokens: int = 50) -> Tuple[str, int]:
+        """Generate response autoregressively.
+
+        Args:
+            logits: Logits from the previous forward pass. logits[0, -1] is
+                    used to predict the first generated token, avoiding a
+                    redundant forward pass on the last input token.
+            max_tokens: Maximum tokens to generate.
+        """
         generated = []
+        current_logits = logits
 
         for _ in range(max_tokens):
+            next_token = current_logits[0, -1].argmax().item()
+            if next_token == self.tokenizer.eos_token_id:
+                break
+
+            generated.append(next_token)
+            self.token_ids.append(next_token)
+
+            # Feed this token to create its KV cache entry and get next logits
             seq_len = self.cache.get_seq_length()
-            last_token = self.token_ids[-1] if not generated else generated[-1]
-            input_ids = torch.tensor([[last_token]])
+            input_ids = torch.tensor([[next_token]])
             position_ids = torch.tensor([[seq_len]])
 
             with torch.no_grad():
@@ -516,14 +552,8 @@ class RollingCompactorV2:
                 )
 
             self.cache = outputs.past_key_values
-            next_token = outputs.logits[0, -1].argmax().item()
-
-            if next_token == self.tokenizer.eos_token_id:
-                break
-
-            generated.append(next_token)
-            self.token_ids.append(next_token)
             self.cache_positions.append(seq_len)
+            current_logits = outputs.logits
 
         return self.tokenizer.decode(generated, skip_special_tokens=True), len(generated)
 
@@ -628,13 +658,13 @@ class TraditionalCompactorV2:
             self.cache = outputs.past_key_values
 
         # Add new tokens
-        self._append_tokens(new_tokens)
+        logits = self._append_tokens(new_tokens)
 
         # Generate response
         response = ""
         tokens_generated = 0
         if role == "user":
-            response, tokens_generated = self._generate_response()
+            response, tokens_generated = self._generate_response(logits)
 
         tokens_after = len(self.token_ids)
         kv_after = self.cache.get_seq_length() if self.cache else 0
@@ -697,7 +727,8 @@ class TraditionalCompactorV2:
             skip_special_tokens=True,
         ).strip()
 
-    def _append_tokens(self, new_tokens: List[int]):
+    def _append_tokens(self, new_tokens: List[int]) -> torch.Tensor:
+        """Append new tokens and return output logits."""
         if self.cache is None:
             input_ids = torch.tensor([new_tokens])
             with torch.no_grad():
@@ -719,13 +750,24 @@ class TraditionalCompactorV2:
             self.cache = outputs.past_key_values
             self.token_ids.extend(new_tokens)
 
-    def _generate_response(self, max_tokens: int = 50) -> Tuple[str, int]:
+        return outputs.logits
+
+    def _generate_response(self, logits: torch.Tensor, max_tokens: int = 50) -> Tuple[str, int]:
+        """Generate response using logits from _append_tokens for the first token."""
         generated = []
+        current_logits = logits
 
         for _ in range(max_tokens):
+            next_token = current_logits[0, -1].argmax().item()
+            if next_token == self.tokenizer.eos_token_id:
+                break
+
+            generated.append(next_token)
+            self.token_ids.append(next_token)
+
+            # Feed token to create its KV entry and get next logits
             seq_len = self.cache.get_seq_length()
-            last_token = self.token_ids[-1] if not generated else generated[-1]
-            input_ids = torch.tensor([[last_token]])
+            input_ids = torch.tensor([[next_token]])
             position_ids = torch.tensor([[seq_len]])
 
             with torch.no_grad():
@@ -737,13 +779,7 @@ class TraditionalCompactorV2:
                 )
 
             self.cache = outputs.past_key_values
-            next_token = outputs.logits[0, -1].argmax().item()
-
-            if next_token == self.tokenizer.eos_token_id:
-                break
-
-            generated.append(next_token)
-            self.token_ids.append(next_token)
+            current_logits = outputs.logits
 
         return self.tokenizer.decode(generated, skip_special_tokens=True), len(generated)
 

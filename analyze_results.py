@@ -1,237 +1,203 @@
 """
-Analyze experiment results and produce the final report.
+Analyze v2 experiment results: accuracy, KV reuse, and compaction summaries.
 
-Outputs:
-1. Results table with bootstrap 95% CIs on probe accuracy
-2. Per-turn plots of cumulative prefill tokens and KV reuse rate
-3. Written summary
+Usage:
+    python analyze_results.py                          # analyze results_v2.json
+    python analyze_results.py results_claude.json      # analyze a specific file
+    python analyze_results.py results_v2.json results_claude.json  # compare two
 """
 
 import json
-import numpy as np
-import matplotlib.pyplot as plt
+import sys
+import random
 from pathlib import Path
+from typing import List, Dict, Any, Optional
 
 
-def bootstrap_ci(data, n_bootstrap=1000, ci=0.95):
-    """Compute bootstrap confidence interval."""
+def bootstrap_ci(data: List[float], n_bootstrap: int = 5000, ci: float = 0.95):
+    """Compute bootstrap confidence interval (stdlib only)."""
     if len(data) == 0:
-        return 0, 0, 0
-    data = np.array(data)
-    bootstraps = []
-    for _ in range(n_bootstrap):
-        sample = np.random.choice(data, size=len(data), replace=True)
-        bootstraps.append(np.mean(sample))
-    lower = np.percentile(bootstraps, (1 - ci) / 2 * 100)
-    upper = np.percentile(bootstraps, (1 + ci) / 2 * 100)
-    return np.mean(data), lower, upper
+        return 0.0, 0.0, 0.0
+    n = len(data)
+    rng = random.Random(42)
+    bootstraps = sorted(
+        sum(rng.choices(data, k=n)) / n for _ in range(n_bootstrap)
+    )
+    lower_idx = int((1 - ci) / 2 * n_bootstrap)
+    upper_idx = int((1 + ci) / 2 * n_bootstrap) - 1
+    return sum(data) / n, bootstraps[lower_idx], bootstraps[upper_idx]
 
 
-def analyze_results(results_path: str = "results.json"):
-    """Analyze and report experiment results."""
+def analyze_file(results_path: str) -> Dict[str, Any]:
+    """Analyze a single results file and return structured stats."""
     with open(results_path) as f:
         results = json.load(f)
 
-    print("=" * 70)
-    print("EXPERIMENT RESULTS")
-    print("=" * 70)
+    metadata = results["metadata"]
+    conditions = {}
 
-    # Results table
-    print("\n## Probe Accuracy by Condition (with 95% Bootstrap CIs)")
-    print("-" * 70)
-    print(f"{'Condition':<15} {'Mean':>10} {'95% CI':>20} {'N Traj':>10} {'N Probes':>10}")
-    print("-" * 70)
+    for condition in metadata["conditions"]:
+        traj_results = [r for r in results["trajectory_results"]
+                        if r["condition"] == condition]
 
-    condition_stats = {}
+        # Probe accuracy per trajectory
+        accuracies = [r["accuracy"] for r in traj_results]
+        mean, ci_lower, ci_upper = bootstrap_ci(accuracies)
 
-    for condition, data in results["conditions"].items():
-        accuracies = [r["probe_accuracy"] for r in data]
-        mean, lower, upper = bootstrap_ci(accuracies)
-        n_traj = len(data)
-        n_probes = sum(r["num_probes"] for r in data)
+        # KV reuse (aggregate across trajectories)
+        total_fresh = sum(r["total_kv_fresh"] for r in traj_results)
+        total_reused = sum(r["total_kv_reused"] for r in traj_results)
+        reuse_rate = total_reused / (total_fresh + total_reused) if (total_fresh + total_reused) > 0 else 0.0
 
-        condition_stats[condition] = {
-            "mean": mean,
-            "ci_lower": lower,
-            "ci_upper": upper,
-            "n_traj": n_traj,
-            "n_probes": n_probes,
-            "prefill_tokens": [r["total_prefill_tokens"] for r in data],
+        # Compaction events
+        compaction_events = sum(r["compaction_events"] for r in traj_results)
+        tokens_compacted = sum(r["total_tokens_compacted"] for r in traj_results)
+        summary_tokens = sum(r["total_summary_tokens"] for r in traj_results)
+
+        # Timing
+        total_time = sum(r["total_time_ms"] for r in traj_results)
+        avg_time = total_time / len(traj_results) if traj_results else 0
+
+        # Per-probe breakdown by distance from fact injection
+        probe_by_distance = {}
+        for r in traj_results:
+            for p in r["probes"]:
+                distance = p["turn_idx"] - p["fact_turn"]
+                bucket = "0-5" if distance <= 5 else "6-15" if distance <= 15 else "16+"
+                probe_by_distance.setdefault(bucket, []).append(1.0 if p["correct"] else 0.0)
+
+        conditions[condition] = {
+            "n_trajectories": len(traj_results),
+            "n_probes": sum(r["total_probes"] for r in traj_results),
+            "accuracy": mean,
+            "ci_lower": ci_lower,
+            "ci_upper": ci_upper,
+            "kv_reuse_rate": reuse_rate,
+            "kv_fresh": total_fresh,
+            "kv_reused": total_reused,
+            "compaction_events": compaction_events,
+            "tokens_compacted": tokens_compacted,
+            "summary_tokens": summary_tokens,
+            "compression_ratio": summary_tokens / tokens_compacted if tokens_compacted > 0 else 0,
+            "avg_time_ms": avg_time,
+            "probe_by_distance": {k: (sum(v) / len(v), len(v)) for k, v in probe_by_distance.items()},
         }
 
-        print(f"{condition:<15} {mean:>10.1%} [{lower:>7.1%}, {upper:>7.1%}] {n_traj:>10} {n_probes:>10}")
-
-    print("-" * 70)
-
-    # Prefill tokens comparison
-    print("\n## Prefill Tokens by Condition")
-    print("-" * 70)
-    print(f"{'Condition':<15} {'Mean':>10} {'Std':>10} {'Min':>10} {'Max':>10}")
-    print("-" * 70)
-
-    for condition, stats in condition_stats.items():
-        prefills = stats["prefill_tokens"]
-        if prefills:
-            print(f"{condition:<15} {np.mean(prefills):>10.0f} {np.std(prefills):>10.0f} "
-                  f"{np.min(prefills):>10.0f} {np.max(prefills):>10.0f}")
-
-    print("-" * 70)
-
-    # Check decision rules
-    print("\n## Decision Rules Check")
-    print("-" * 70)
-
-    if "baseline" in condition_stats and "rolling" in condition_stats:
-        baseline_acc = condition_stats["baseline"]["mean"]
-        rolling_acc = condition_stats["rolling"]["mean"]
-        diff_pp = (baseline_acc - rolling_acc) * 100
-
-        print(f"Baseline accuracy: {baseline_acc:.1%}")
-        print(f"Rolling accuracy: {rolling_acc:.1%}")
-        print(f"Difference: {diff_pp:+.1f} percentage points")
-
-        if abs(diff_pp) <= 5:
-            print("-> Within 5pp: Mechanism is VIABLE (primary claim: efficiency)")
-        elif abs(diff_pp) <= 10:
-            print("-> Within 10pp: Mechanism works but with quality tradeoff")
-        else:
-            print("-> More than 10pp: Investigate degradation patterns")
-
-    if "traditional" in condition_stats and "rolling" in condition_stats:
-        trad_acc = condition_stats["traditional"]["mean"]
-        rolling_acc = condition_stats["rolling"]["mean"]
-        diff_pp = (trad_acc - rolling_acc) * 100
-
-        print(f"\nTraditional accuracy: {trad_acc:.1%}")
-        print(f"Rolling accuracy: {rolling_acc:.1%}")
-        print(f"Difference: {diff_pp:+.1f} percentage points")
-
-        if abs(diff_pp) <= 5:
-            print("-> Rolling compaction matches traditional within 5pp")
-
-    print("-" * 70)
-
-    # Generate plots
-    generate_plots(results, condition_stats)
-
-    # Generate summary
-    generate_summary(condition_stats)
-
-    return condition_stats
+    return {"metadata": metadata, "conditions": conditions}
 
 
-def generate_plots(results, condition_stats):
-    """Generate per-turn plots."""
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+def print_report(stats: Dict[str, Any], label: str = ""):
+    """Print formatted analysis report."""
+    metadata = stats["metadata"]
+    conditions = stats["conditions"]
 
-    # Plot 1: Probe accuracy by condition
-    conditions = list(condition_stats.keys())
-    means = [condition_stats[c]["mean"] for c in conditions]
-    ci_lower = [condition_stats[c]["ci_lower"] for c in conditions]
-    ci_upper = [condition_stats[c]["ci_upper"] for c in conditions]
+    header = f"Results: {label}" if label else "Results"
+    print(f"\n{'=' * 70}")
+    print(header)
+    print(f"{'=' * 70}")
+    print(f"Model: {metadata['model']}")
+    print(f"Dataset: {metadata['dataset']} ({metadata['num_trajectories']} trajectories)")
+    config = metadata["config"]
+    print(f"Config: context_limit={config['context_limit']}, "
+          f"chunks_per_cycle={config['chunks_per_cycle']}, "
+          f"summary_ratio={config['summary_ratio']}")
+    if config.get("use_claude"):
+        print(f"Summarizer: {config.get('claude_model', 'Claude')}")
 
-    errors = [[m - l for m, l in zip(means, ci_lower)],
-              [u - m for m, u in zip(means, ci_upper)]]
+    # Accuracy table
+    print(f"\n{'─' * 70}")
+    print(f"{'Condition':<14} {'Accuracy':>10} {'95% CI':>20} {'N Probes':>10}")
+    print(f"{'─' * 70}")
+    for cond, s in conditions.items():
+        print(f"{cond:<14} {s['accuracy']:>10.1%} "
+              f"[{s['ci_lower']:>7.1%}, {s['ci_upper']:>7.1%}] "
+              f"{s['n_probes']:>10}")
+    print(f"{'─' * 70}")
 
-    ax1 = axes[0]
-    bars = ax1.bar(conditions, means, yerr=errors, capsize=5, color=['#2ecc71', '#3498db', '#e74c3c'])
-    ax1.set_ylabel('Probe Accuracy')
-    ax1.set_title('Probe Accuracy by Condition (95% CI)')
-    ax1.set_ylim(0, 1.1)
+    # KV reuse table
+    print(f"\n{'─' * 70}")
+    print(f"{'Condition':<14} {'KV Reuse':>10} {'Compact Events':>16} "
+          f"{'Tokens Compacted':>18} {'Compression':>13}")
+    print(f"{'─' * 70}")
+    for cond, s in conditions.items():
+        print(f"{cond:<14} {s['kv_reuse_rate']:>10.1%} "
+              f"{s['compaction_events']:>16} "
+              f"{s['tokens_compacted']:>18} "
+              f"{s['compression_ratio']:>12.1%}")
+    print(f"{'─' * 70}")
 
-    for bar, mean in zip(bars, means):
-        ax1.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.02,
-                f'{mean:.1%}', ha='center', va='bottom', fontsize=10)
+    # Probe accuracy by distance from fact injection
+    print(f"\n{'─' * 70}")
+    print(f"Probe accuracy by distance from fact injection:")
+    print(f"{'─' * 70}")
+    print(f"{'Condition':<14} {'0-5 turns':>12} {'6-15 turns':>12} {'16+ turns':>12}")
+    print(f"{'─' * 70}")
+    for cond, s in conditions.items():
+        parts = []
+        for bucket in ["0-5", "6-15", "16+"]:
+            if bucket in s["probe_by_distance"]:
+                acc, n = s["probe_by_distance"][bucket]
+                parts.append(f"{acc:>5.0%} (n={n:<2})")
+            else:
+                parts.append(f"{'—':>10}")
+        print(f"{cond:<14} {'  '.join(parts)}")
+    print(f"{'─' * 70}")
 
-    # Plot 2: Prefill tokens by condition
-    ax2 = axes[1]
-    prefill_data = [condition_stats[c]["prefill_tokens"] for c in conditions]
-    bp = ax2.boxplot(prefill_data, labels=conditions, patch_artist=True)
+    # Pairwise comparisons
+    print(f"\nPairwise accuracy differences:")
+    cond_list = list(conditions.keys())
+    for i, c1 in enumerate(cond_list):
+        for c2 in cond_list[i+1:]:
+            diff = (conditions[c1]["accuracy"] - conditions[c2]["accuracy"]) * 100
+            print(f"  {c1} vs {c2}: {diff:+.1f}pp")
 
-    colors = ['#2ecc71', '#3498db', '#e74c3c']
-    for patch, color in zip(bp['boxes'], colors):
-        patch.set_facecolor(color)
-        patch.set_alpha(0.7)
-
-    ax2.set_ylabel('Total Prefill Tokens')
-    ax2.set_title('Prefill Tokens by Condition')
-
-    plt.tight_layout()
-    plt.savefig('results_plots.png', dpi=150)
-    print("\nPlots saved to results_plots.png")
+    # Timing
+    print(f"\nAvg wall-clock per trajectory:")
+    for cond, s in conditions.items():
+        print(f"  {cond}: {s['avg_time_ms']/1000:.1f}s")
 
 
-def generate_summary(condition_stats):
-    """Generate written summary."""
-    summary = """
-## Summary of Findings
+def print_comparison(stats_list: List[Dict[str, Any]], labels: List[str]):
+    """Print side-by-side comparison of multiple result files."""
+    print(f"\n{'=' * 70}")
+    print("Cross-file Comparison")
+    print(f"{'=' * 70}")
 
-### Experiment Setup
-- Model: Qwen2.5-0.5B-Instruct (CPU)
-- Task: Multi-turn Fact Tracking
-- Conditions: Baseline (no compaction), Traditional (full re-prefill), Rolling (KV re-rotation)
+    # Collect all conditions across files
+    all_conditions = set()
+    for stats in stats_list:
+        all_conditions.update(stats["conditions"].keys())
 
-### Key Results
+    for cond in sorted(all_conditions):
+        print(f"\n  {cond}:")
+        for label, stats in zip(labels, stats_list):
+            if cond in stats["conditions"]:
+                s = stats["conditions"][cond]
+                print(f"    {label:<30} acc={s['accuracy']:.1%}  "
+                      f"reuse={s['kv_reuse_rate']:.1%}  "
+                      f"compactions={s['compaction_events']}")
 
-"""
 
-    if "baseline" in condition_stats:
-        summary += f"**Baseline (No Compaction):**\n"
-        summary += f"- Probe accuracy: {condition_stats['baseline']['mean']:.1%} "
-        summary += f"(95% CI: [{condition_stats['baseline']['ci_lower']:.1%}, {condition_stats['baseline']['ci_upper']:.1%}])\n"
-        summary += f"- Represents upper bound on quality (full context available)\n\n"
+def main():
+    paths = sys.argv[1:] if len(sys.argv) > 1 else ["results_v2.json"]
 
-    if "traditional" in condition_stats:
-        summary += f"**Traditional Compaction:**\n"
-        summary += f"- Probe accuracy: {condition_stats['traditional']['mean']:.1%} "
-        summary += f"(95% CI: [{condition_stats['traditional']['ci_lower']:.1%}, {condition_stats['traditional']['ci_upper']:.1%}])\n"
-        summary += f"- Summarizes full history, discards all KV cache, re-prefills\n\n"
+    all_stats = []
+    labels = []
 
-    if "rolling" in condition_stats:
-        summary += f"**Rolling Compaction (This Work):**\n"
-        summary += f"- Probe accuracy: {condition_stats['rolling']['mean']:.1%} "
-        summary += f"(95% CI: [{condition_stats['rolling']['ci_lower']:.1%}, {condition_stats['rolling']['ci_upper']:.1%}])\n"
-        summary += f"- Preserves KV for surviving tokens via RoPE re-rotation\n\n"
+    for path in paths:
+        if not Path(path).exists():
+            print(f"File not found: {path}", file=sys.stderr)
+            continue
 
-    # Analysis
-    summary += "### Analysis\n\n"
+        label = Path(path).stem
+        stats = analyze_file(path)
+        print_report(stats, label=label)
+        all_stats.append(stats)
+        labels.append(label)
 
-    if "baseline" in condition_stats and "rolling" in condition_stats:
-        diff = (condition_stats["baseline"]["mean"] - condition_stats["rolling"]["mean"]) * 100
-        summary += f"Rolling compaction is {abs(diff):.1f}pp {'below' if diff > 0 else 'above'} baseline.\n"
-
-    if "traditional" in condition_stats and "rolling" in condition_stats:
-        diff = (condition_stats["traditional"]["mean"] - condition_stats["rolling"]["mean"]) * 100
-        summary += f"Rolling compaction is {abs(diff):.1f}pp {'below' if diff > 0 else 'above'} traditional.\n"
-
-    summary += """
-### Observations
-
-1. **Mechanism Correctness**: The RoPE re-rotation mechanism produces coherent outputs (verified in Step 4).
-
-2. **Quality Preservation**: [To be filled based on results]
-
-3. **Efficiency Story**: Rolling compaction aims to avoid periodic full re-prefills by preserving KV cache entries for surviving tokens.
-
-### Limitations
-
-- Small sample size (pilot study)
-- CPU-only execution (slower, but mechanism is identical)
-- Aggressive compaction thresholds for testing
-
-### Next Steps
-
-- Scale to 100+ trajectories with GPU
-- Test on longer contexts (10k+ tokens)
-- Evaluate on real agent benchmarks
-"""
-
-    print(summary)
-
-    with open("summary.md", "w") as f:
-        f.write(summary)
-    print("\nSummary saved to summary.md")
+    if len(all_stats) > 1:
+        print_comparison(all_stats, labels)
 
 
 if __name__ == "__main__":
-    analyze_results()
+    main()
